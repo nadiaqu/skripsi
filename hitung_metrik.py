@@ -1,4 +1,3 @@
-
 import json
 import math
 import sqlite3
@@ -14,7 +13,7 @@ try:
 except ImportError:
     wilcoxon = None
 
-DB_PATH = sys.argv[1] if len(sys.argv) > 1 else "penilaian.db"
+ARGV = sys.argv[1:]
 AMBANG = 4
 K_LIST = (5, 10)
 SISTEM = ("ddc_saja", "ddc_mbert", "mbert_saja")
@@ -48,9 +47,14 @@ def kappa_berbobot(a, b, m=5):
 
 
 def main():
-    with closing(sqlite3.connect(DB_PATH)) as con:
-        sesi = pd.read_sql_query("SELECT * FROM sesi", con)
-        nilai = pd.read_sql_query("SELECT * FROM nilai", con)
+    if len(ARGV) >= 2 and ARGV[0].endswith(".csv"):
+        teks = {"rater": str, "query_id": str, "buku_id": str}
+        sesi = pd.read_csv(ARGV[0], dtype=teks)
+        nilai = pd.read_csv(ARGV[1], dtype=teks)
+    else:
+        with closing(sqlite3.connect(ARGV[0] if ARGV else "penilaian.db")) as con:
+            sesi = pd.read_sql_query("SELECT * FROM sesi", con)
+            nilai = pd.read_sql_query("SELECT * FROM nilai", con)
     print(f"{len(sesi)} sesi, {len(nilai)} nilai, {sesi['rater'].nunique()} penilai\n")
 
     peta_nilai = {}
@@ -111,7 +115,6 @@ def main():
     else:
         print("scipy belum terpasang: uji Wilcoxon dilewati (pip install scipy).\n")
 
-    # kesepakatan antar penilai pada buku yang dinilai dua orang untuk query yang sama
     a_all, b_all = [], []
     for qid, g in nilai.groupby("query_id"):
         per_rater = {r: dict(zip(x["buku_id"], x["nilai"])) for r, x in g.groupby("rater")}

@@ -1,3 +1,12 @@
+"""Prototipe rekomendasi buku (DDC + mBERT).
+
+Dua mode:
+  - Demo  (alamat biasa)   : untuk sempro, dosen, pustakawan. Nama algoritma tampil.
+  - Uji   (alamat ?mode=uji): untuk penilai. Algoritma disamarkan, posisi daftar diacak, ada form nilai 1-5.
+
+Jalankan:  streamlit run app.py
+"""
+import hmac
 import html
 
 import pandas as pd
@@ -13,6 +22,7 @@ TAMPILKAN_SUBJEK_UJI = True
 
 st.set_page_config(page_title="Rekomendasi Buku", page_icon="📗", layout="wide")
 MODE_UJI = st.query_params.get("mode") == "uji"
+MODE_ADMIN = st.query_params.get("mode") == "admin"
 
 st.markdown(
     """
@@ -30,7 +40,8 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
-judul_header = "Penilaian Rekomendasi Buku" if MODE_UJI else "Rekomendasi Buku Perpustakaan"
+judul_header = ("Penilaian Rekomendasi Buku" if MODE_UJI else
+                "Admin penilaian" if MODE_ADMIN else "Rekomendasi Buku Perpustakaan")
 sub_header = ("Bantu menilai seberapa relevan rekomendasi yang diberikan" if MODE_UJI
               else "Prototipe: penelusuran hierarki DDC dan pengurutan mBERT")
 st.markdown(f"<div class='header-bar'><h1>{judul_header}</h1><p>{sub_header}</p></div>", unsafe_allow_html=True)
@@ -43,8 +54,14 @@ def muat():
 
 @st.cache_resource
 def siapkan_db():
+    try:
+        sb = st.secrets.get("supabase")
+        if sb and sb.get("url") and sb.get("key"):
+            penyimpanan.atur_supabase(str(sb["url"]), str(sb["key"]))
+    except Exception:
+        pass
     penyimpanan.siapkan()
-    return True
+    return penyimpanan.nama_backend()
 
 
 @st.cache_data(show_spinner=False)
@@ -53,11 +70,11 @@ def cari(kata, maks):
 
 
 df, V, daftar_lc, id_ke_idx = muat()
-if MODE_UJI:
+if MODE_UJI or MODE_ADMIN:
     siapkan_db()
 
 S = st.session_state
-for nama, awal in dict(halaman="awal", kata="", buku=None, maks=20, nilai={}, sesi=None).items():
+for nama, awal in dict(halaman="awal", kata="", buku=None, maks=20, nilai={}, sesi=None, galat="").items():
     if nama not in S:
         S[nama] = awal
 
@@ -115,6 +132,11 @@ def tambah_maks():
     S["maks"] = S["maks"] + 20
 
 
+def selesai():
+    S["halaman"] = "awal"
+    S["kata"] = ""
+
+
 def form_cari(sejajar):
     with st.form("form_cari"):
         if sejajar:
@@ -139,6 +161,49 @@ def bar_atas():
         else:
             st.toggle("Bandingkan 3 algoritma", key="tiga_mode")
     return kiri
+
+
+def halaman_admin():
+    st.subheader("Unduh data penilaian")
+    try:
+        sandi_benar = st.secrets.get("admin_password")
+    except Exception:
+        sandi_benar = None
+    if not sandi_benar:
+        st.warning("Sandi admin belum diatur. Isi admin_password di Settings > Secrets (Streamlit Cloud) "
+                   "atau di .streamlit/secrets.toml.")
+        return
+    sandi = st.text_input("Sandi admin", type="password")
+    if not sandi:
+        return
+    if not hmac.compare_digest(sandi.encode(), str(sandi_benar).encode()):
+        st.error("Sandi salah.")
+        return
+    st.write(f"Penyimpanan: **{penyimpanan.nama_backend()}**")
+    if penyimpanan.nama_backend() == "SQLite":
+        st.warning("SQLite tidak permanen di Streamlit Cloud (data bisa hilang saat restart atau deploy ulang). "
+                   "Untuk penilaian sungguhan, atur Supabase di Secrets.")
+    if st.button("Tes koneksi penyimpanan"):
+        berhasil, pesan = penyimpanan.tes_koneksi()
+        (st.success if berhasil else st.error)(pesan)
+    try:
+        sesi_df, nilai_df = penyimpanan.tabel("sesi"), penyimpanan.tabel("nilai")
+    except Exception as e:
+        st.error(f"Gagal membaca data: {e}")
+        return
+    ada = len(sesi_df) > 0
+    st.write(f"{sesi_df['rater'].nunique() if ada else 0} penilai, {len(sesi_df)} sesi, {len(nilai_df)} nilai")
+    st.download_button("Unduh nilai.csv", nilai_df.to_csv(index=False).encode("utf-8"),
+                       file_name="nilai.csv", mime="text/csv")
+    st.download_button("Unduh sesi.csv", sesi_df.to_csv(index=False).encode("utf-8"),
+                       file_name="sesi.csv", mime="text/csv")
+    if penyimpanan.nama_backend() == "SQLite":
+        st.download_button("Unduh penilaian.db", penyimpanan.salinan_db(), file_name="penilaian.db")
+
+
+if MODE_ADMIN:
+    halaman_admin()
+    st.stop()
 
 
 if MODE_UJI and "rater" not in S:
@@ -206,8 +271,12 @@ def simpan_nilai_cb(buku_id, kunci):
     nilai = S.get(kunci)
     if nilai is None:
         return
-    S["nilai"][buku_id] = int(nilai)
-    penyimpanan.simpan_nilai(S["rater"]["kode"], S["sesi"]["query_id"], buku_id, int(nilai))
+    try:
+        penyimpanan.simpan_nilai(S["rater"]["kode"], S["sesi"]["query_id"], buku_id, int(nilai))
+        S["nilai"][buku_id] = int(nilai)
+        S["galat"] = ""
+    except Exception as e:
+        S["galat"] = f"Nilai terakhir BELUM tersimpan ({e}). Coba pilih lagi angkanya."
 
 
 def simpan_terbaik_cb(kunci):
@@ -215,8 +284,12 @@ def simpan_terbaik_cb(kunci):
     if label is None:
         return
     sistem = "sama" if label == "Sama saja" else S["sesi"]["susunan"][label]
-    penyimpanan.simpan_pilihan(S["rater"]["kode"], S["sesi"]["query_id"], sistem)
-    S["sesi"]["pilihan_terbaik"] = sistem
+    try:
+        penyimpanan.simpan_pilihan(S["rater"]["kode"], S["sesi"]["query_id"], sistem)
+        S["sesi"]["pilihan_terbaik"] = sistem
+        S["galat"] = ""
+    except Exception as e:
+        S["galat"] = f"Pilihan terakhir BELUM tersimpan ({e}). Coba pilih lagi."
 
 
 def kartu_uji(rank, buku_id, label):
@@ -225,7 +298,6 @@ def kartu_uji(rank, buku_id, label):
         st.markdown(kartu_html(j, rank=rank, ddc=False, subjek=TAMPILKAN_SUBJEK_UJI), unsafe_allow_html=True)
         kunci = f"n_{label}_{buku_id}"
         tersimpan = S["nilai"].get(buku_id)
-        # buku yang sama di daftar lain memakai nilai yang sama
         if tersimpan is not None and S.get(kunci) != tersimpan:
             S[kunci] = tersimpan
         st.radio("Nilai", [1, 2, 3, 4, 5], index=None, horizontal=True, key=kunci,
@@ -237,16 +309,22 @@ def halaman_uji(i):
     qid = df.at[i, "oai_identifier"]
 
     if S["sesi"] is None or S["sesi"]["query_id"] != qid:
-        sesi = penyimpanan.ambil_sesi(rater, qid)
-        if sesi is None:
-            daftar, _ = core.hitung_semua(i, df, V, K_UJI)
-            susunan = {f"Daftar {n + 1}": s for n, s in enumerate(core.acak_susunan(rater, qid))}
-            ids = {s: [df.at[h["idx"], "oai_identifier"] for h in daftar[s]] for s in daftar}
-            sesi = penyimpanan.buat_sesi(rater, S["rater"]["prodi"], qid, df.at[i, "full_title"],
-                                         K_UJI, susunan, ids)
-        S["sesi"] = sesi
-        S["nilai"] = penyimpanan.ambil_nilai(rater, qid)
+        try:
+            sesi = penyimpanan.ambil_sesi(rater, qid)
+            if sesi is None:
+                daftar, _ = core.hitung_semua(i, df, V, K_UJI)
+                susunan = {f"Daftar {n + 1}": s for n, s in enumerate(core.acak_susunan(rater, qid))}
+                ids = {s: [df.at[h["idx"], "oai_identifier"] for h in daftar[s]] for s in daftar}
+                sesi = penyimpanan.buat_sesi(rater, S["rater"]["prodi"], qid, df.at[i, "full_title"],
+                                             K_UJI, susunan, ids)
+            S["sesi"] = sesi
+            S["nilai"] = penyimpanan.ambil_nilai(rater, qid)
+        except Exception as e:
+            st.error(f"Tidak bisa terhubung ke penyimpanan: {e}. Muat ulang halaman, atau hubungi peneliti.")
+            return
     sesi = S["sesi"]
+    if S["galat"]:
+        st.error(S["galat"])
 
     semua_id = sorted({b for ids in sesi["daftar"].values() for b in ids})
     if not semua_id:
@@ -256,7 +334,8 @@ def halaman_uji(i):
     st.markdown(
         "**Seberapa relevan buku ini bagi orang yang sedang mencari buku di atas?** "
         "Beri nilai pada setiap buku: 1 = tidak relevan, 3 = cukup relevan, 5 = sangat relevan. "
-        "Buku yang sama di beberapa daftar hanya perlu dinilai sekali."
+        "Buku yang sama di beberapa daftar hanya perlu dinilai sekali. "
+        "**Nilai tersimpan otomatis setiap kali kamu memilih, jadi tidak ada tombol kirim.**"
     )
     sudah = sum(b in S["nilai"] for b in semua_id)
     st.progress(sudah / len(semua_id))
@@ -272,8 +351,8 @@ def halaman_uji(i):
                 for r, buku_id in enumerate(sesi["daftar"][sistem], 1):
                     kartu_uji(r, buku_id, label)
 
-    if sudah == len(semua_id):
-        st.success("Semua buku sudah dinilai. Satu pertanyaan terakhir, lalu kamu boleh memilih buku lain.")
+    if sudah == len(semua_id) and not sesi.get("pilihan_terbaik"):
+        st.success("Semua buku sudah dinilai dan tersimpan. Satu pertanyaan terakhir di bawah ini.")
     opsi = ["Daftar 1", "Daftar 2", "Daftar 3", "Sama saja"]
     tersimpan = sesi.get("pilihan_terbaik")
     balik = {sistem: label for label, sistem in sesi["susunan"].items()}
@@ -281,6 +360,9 @@ def halaman_uji(i):
     kunci = f"terbaik_{qid}"
     st.radio("Menurutmu, daftar mana yang paling relevan secara keseluruhan?", opsi, index=awal,
              horizontal=True, key=kunci, on_change=simpan_terbaik_cb, args=(kunci,))
+    if sudah == len(semua_id) and sesi.get("pilihan_terbaik"):
+        st.success("Terima kasih! Semua penilaian untuk buku ini sudah tersimpan.")
+        st.button("Selesai, pilih buku lain", on_click=selesai)
 
 
 if S["halaman"] == "awal":
